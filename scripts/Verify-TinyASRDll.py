@@ -37,6 +37,19 @@ class VerificationError(RuntimeError):
     """Raised when a DLL fails a structural or ABI check."""
 
 
+def configure_console_encoding() -> None:
+    """Use UTF-8 for diagnostic output on Windows runners and local consoles.
+
+    GitHub's Windows runner can expose a CP1252 stdout even when Python's
+    source is UTF-8. Reconfigure both streams so Traditional Chinese paths and
+    diagnostics cannot turn a successful DLL check into a UnicodeEncodeError.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def inspect_pe(path: Path) -> tuple[int, int]:
     data = path.read_bytes()
     if len(data) < 0x40 or data[:2] != b"MZ":
@@ -89,6 +102,7 @@ def verify_exports(path: Path) -> int:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="驗證 TinyASR jpASMR Windows x64 DLL")
     parser.add_argument("dll", type=Path, help="tinyasr.dll 路徑")
     args = parser.parse_args()
