@@ -1,0 +1,4 @@
+-r requirements-runtime.txt
+pytest>=8
+# Optional reference-only dependency for comparing Whisper log-mel math.
+librosa>=0.10
