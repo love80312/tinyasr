@@ -128,7 +128,7 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
 
 /* Live audio. lang: the one language to recognize in: a code of tinyasr_lang (any case), or a plain language the model
  * has variants of ("uz": its first, "uz-Latn"; so pass the exact code when the script or variant matters, and
- * "ku-Kurmanji" or "ku-Sorani", not "ku"). NULL, "", a list, or a language the model lacks: returns NULL with the
+ * "ku-Kurmanji" or "ku-Sorani", not "ku"). NULL, "", a list, or the language the model lacks: returns NULL with the
  * reason in err (may be NULL). To choose among several, see tinylid_detect; to change the language, start a new session.
  * clock: monotonic seconds, or NULL. beam: beam width of the full-context passes (0: the default, 4; 1: greedy,
  * fastest; streaming text is always greedy). push / finish return a JSON array of events:
@@ -154,14 +154,22 @@ void tinyasr_session_free(tinyasr_session *s);
 
 /* A recorded file, fed in chunks (16 kHz mono float; lang (exactly one), beam and err as for sessions): only the full-context pass,
  * piece by piece, with a bounded sliding window (~2-3 MiB RAM even for hour-long recordings).
- * Call tinyasr_file_push with chunks of audio, drain ready pieces with tinyasr_file_next (returns a JSON array of
- * {"text","start","end"} in seconds, or NULL when more audio is needed), then call tinyasr_file_finish and drain
- * tinyasr_file_next until NULL. Returns NULL as tinyasr_session_new does. */
+ * Call tinyasr_file_set_vad_mask before the first audio push to supply a complete external speech mask, one byte per
+ * 40 ms frame (0 = non-speech, nonzero = speech). The mask replaces the built-in Silero VAD for this file only. If
+ * the external VAD produces 20 ms frames, combine adjacent pair flags with logical OR. Do not pre-concatenate or
+ * pre-trim audio. Timestamps remain on the original recording timeline. The mask frame count must equal
+ * ceil(audio_samples / 640).
+ * After pushing audio, call tinyasr_file_finish_checked (returns 1 on success, 0 on a mask length mismatch), then
+ * drain ready pieces with tinyasr_file_next (a JSON array of {"text","start","end"} in seconds, or NULL when done).
+ * Without an external mask, the legacy tinyasr_file_finish call remains valid. Returns NULL as tinyasr_session_new does. */
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
+/* Call once, before tinyasr_file_push. flags points to `count` bytes. Returns 1 on success, 0 on failure (reason in err). */
+int tinyasr_file_set_vad_mask(tinyasr_file *f, const uint8_t *flags, size_t count, char *err, size_t err_len);
 void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,
                               const char *caption, float score);
 void tinyasr_file_push(tinyasr_file *f, const float *pcm, size_t n);
-void tinyasr_file_finish(tinyasr_file *f);
+void tinyasr_file_finish(tinyasr_file *f); /* legacy unchecked finish; use checked form with external VAD */
+int tinyasr_file_finish_checked(tinyasr_file *f, char *err, size_t err_len);
 const char *tinyasr_file_lang(const tinyasr_file *f);
 const char *tinyasr_file_next(tinyasr_file *f);
 float tinyasr_file_progress(const tinyasr_file *f); /* 0..1 of audio pushed so far; -1 for NULL */

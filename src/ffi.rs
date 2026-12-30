@@ -513,6 +513,58 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, lang: *const c_char,
     }
 }
 
+/// Supply a complete external VAD mask before feeding audio to this file.
+///
+/// `flags` contains one byte per 40 ms audio frame from the start of the original recording: 0 means non-speech,
+/// nonzero means speech. The mask must cover the complete recording. For a 20 ms VAD model, combine each adjacent
+/// pair of probabilities with logical OR after thresholding; do not pre-concatenate or pre-trim audio samples.
+/// TinyASR retains the original source-frame map for output timestamps. The built-in Silero VAD is bypassed for this file.
+///
+/// Returns 1 on success, 0 on failure (reason in `err`). Call once, before `tinyasr_file_push`.
+/// # Safety: `f` is null or a live file handle; when non-null, `flags` points to `count` readable bytes
+/// (with `count <= isize::MAX`); `err` is null or `err_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_set_vad_mask(
+    f: *mut CFile,
+    flags: *const u8,
+    count: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        // SAFETY: err is null or has err_len writable bytes.
+        unsafe { put_err("null file handle", err, err_len) };
+        return 0;
+    };
+    if flags.is_null() || count == 0 {
+        // SAFETY: err is null or has err_len writable bytes.
+        unsafe { put_err("external VAD mask is empty", err, err_len) };
+        return 0;
+    }
+    if count > isize::MAX as usize {
+        // SAFETY: err is null or has err_len writable bytes.
+        unsafe { put_err("external VAD mask is too large", err, err_len) };
+        return 0;
+    }
+    // SAFETY: the caller guarantees that flags points to `count` readable bytes; count was bounded above.
+    let bytes = unsafe { core::slice::from_raw_parts(flags, count) };
+    let mut mask = Vec::new();
+    if mask.try_reserve_exact(count).is_err() {
+        // SAFETY: err is null or has err_len writable bytes.
+        unsafe { put_err("not enough memory for external VAD mask", err, err_len) };
+        return 0;
+    }
+    mask.extend(bytes.iter().map(|&flag| flag != 0));
+    match f.f.set_external_vad_mask(mask) {
+        Ok(()) => 1,
+        Err(e) => {
+            // SAFETY: err is null or has err_len writable bytes.
+            unsafe { put_err(&e, err, err_len) };
+            0
+        }
+    }
+}
+
 /// Set context biasing for a file transcription from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (video caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
@@ -543,12 +595,31 @@ pub unsafe extern "C" fn tinyasr_file_push(f: *mut CFile, pcm: *const f32, n: us
     }
 }
 
-/// Signal end-of-audio so `tinyasr_file_next` flushes the remaining pieces.
+/// Signal end-of-audio so `tinyasr_file_next` flushes the remaining pieces (unchecked legacy finish).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_finish(f: *mut CFile) {
     // SAFETY: f is null or came from tinyasr_file_new.
     if let Some(f) = unsafe { f.as_mut() } {
         f.f.finish();
+    }
+}
+
+/// Finish a file transcription, validating that the external VAD mask has exactly one flag per 40 ms frame.
+/// Returns 1 on success, 0 on failure (reason in `err`). Use this instead of `tinyasr_file_finish` with an external mask.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_finish_checked(f: *mut CFile, err: *mut c_char, err_len: usize) -> i32 {
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        // SAFETY: err is null or has err_len writable bytes.
+        unsafe { put_err("null file handle", err, err_len) };
+        return 0;
+    };
+    match f.f.finish_checked() {
+        Ok(()) => 1,
+        Err(e) => {
+            // SAFETY: err is null or has err_len writable bytes.
+            unsafe { put_err(&e, err, err_len) };
+            0
+        }
     }
 }
 

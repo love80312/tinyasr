@@ -10,7 +10,8 @@ include = ["src/**", "include/**", "Cargo.toml", "README.md", "LICENSE"]
 readme = "README.md"
 
 [lib]
-crate-type = ["rlib", "staticlib"]
+# Keep Rust and static-library consumers working; `cdylib` also provides a Windows DLL for a desktop GUI host.
+crate-type = ["rlib", "staticlib", "cdylib"]
 
 [features]
 default = ["std"]

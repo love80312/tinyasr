@@ -8,6 +8,11 @@
 //! left context (a piece the head ended: from the encoder output the head read, `next_here`); a piece cut at 20 s
 //! keeps its words up to the last . ? ! (else up to its longest pause) and the rest is decoded again with the next
 //! piece, as the live session does.
+//!
+//! A file transcription may also receive a complete external VAD mask (one flag per 40 ms frame). In that mode the
+//! supplied mask replaces Silero's speech decisions. The input stays on the original timeline; TinyASR's existing
+//! pause compression keeps its frame map and maps output word times back to the source recording. This is intended
+//! for domain-specific VAD models such as the Japanese ASMR Whisper VAD.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -29,10 +34,13 @@ pub struct Transcription<'m> {
     m: &'m Models,
     audio: Vec<f32>, // sliding window from `base_frame * FR` onward (may end with a partial frame before `finish`)
     vf: Vec<bool>,   // speech flags per frame from `base_frame` onward (as far as needed; see `heard_to`)
+    /// Optional complete external speech mask, indexed by absolute 40 ms frame from the start of the recording.
+    /// Kept separately from `vf`: `vf` is a sliding window and is drained, while this mask is immutable input.
+    external_vad: Option<Vec<bool>>,
     base_frame: usize,
     total_samples: usize, // total samples pushed so far (excluding final zero-padding)
     audio_eof: bool,      // true after `finish()`
-    vad: VadState,        // where the VAD is: its state, whether it's in speech, the global samples it has heard
+    vad: VadState,        // where the built-in VAD is: its state, whether it's in speech, the global samples it has heard
     vad_in: bool,
     vad_done: usize,
     lang: usize, // its place among the model's languages
@@ -57,12 +65,36 @@ impl<'m> Transcription<'m> {
     pub fn new(m: &'m Models, lang: &str, beam: usize) -> Result<Transcription<'m>, String> {
         let lang = m.one_lang(lang)?;
         Ok(Transcription {
-            m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
+            m, audio: Vec::new(), vf: Vec::new(), external_vad: None, base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })
+    }
+
+    /// Supply a complete external VAD mask before feeding audio.
+    ///
+    /// `mask` must contain exactly one boolean for every 40 ms frame of the finished recording. Each flag describes
+    /// whether that frame contains speech. A caller using the ASMR VAD's 20 ms output should combine each adjacent
+    /// pair with logical OR (rather than AND) before passing the mask, so a short whispered onset is not discarded.
+    /// The mask is indexed against the original recording. The host must not pre-concatenate speech segments or
+    /// reset the time origin; TinyASR's existing internal pause compression retains the source-frame map.
+    ///
+    /// Set the mask once, before the first [`Self::push`]. The exact frame count is checked by
+    /// [`Self::finish_checked`]. When this mask is set, the built-in Silero VAD is bypassed for this file only.
+    pub fn set_external_vad_mask(&mut self, mask: Vec<bool>) -> Result<(), String> {
+        if self.audio_eof || self.total_samples != 0 || !self.vf.is_empty() {
+            return Err(String::from("external VAD mask must be set before audio is pushed"));
+        }
+        if self.external_vad.is_some() {
+            return Err(String::from("external VAD mask has already been set"));
+        }
+        if mask.is_empty() {
+            return Err(String::from("external VAD mask is empty"));
+        }
+        self.external_vad = Some(mask);
+        Ok(())
     }
 
     /// Bias beam search toward rare / OOV words automatically extracted from prioritized raw text sources
@@ -96,6 +128,9 @@ impl<'m> Transcription<'m> {
     }
 
     /// Mark end-of-audio: pads any trailing partial 40 ms frame with zeros and allows remaining pieces to flush.
+    ///
+    /// For an external mask, prefer [`Self::finish_checked`] so a missing or excess mask frame is reported instead
+    /// of silently treating missing flags as silence.
     pub fn finish(&mut self) {
         if self.audio_eof {
             return;
@@ -105,6 +140,27 @@ impl<'m> Transcription<'m> {
         if rem != 0 {
             self.audio.resize(self.audio.len() + (FR as usize - rem), 0.0);
         }
+    }
+
+    /// Finish a recording and verify that an external VAD mask exactly covers the padded audio frame count.
+    ///
+    /// This is the recommended finish method when [`Self::set_external_vad_mask`] was used. It validates the
+    /// complete mask before marking the input finished; after a successful finish, repeated calls are harmless.
+    /// A mask cannot be replaced after setting it, so a mismatch requires a new transcription object.
+    pub fn finish_checked(&mut self) -> Result<(), String> {
+        if let Some(mask) = &self.external_vad {
+            let expected = self.total_samples.div_ceil(FR as usize);
+            if mask.len() != expected {
+                return Err(format!(
+                    "external VAD mask frame count mismatch: got {}, expected {} (40 ms per frame)",
+                    mask.len(), expected
+                ));
+            }
+        }
+        if !self.audio_eof {
+            self.finish();
+        }
+        Ok(())
     }
 
     /// Global count of complete 40 ms frames available so far.
@@ -148,9 +204,14 @@ impl<'m> Transcription<'m> {
 
     /// The speech flags (per 40 ms frame, from p > vad_on until p <= vad_off, as live) up to global frame `to`:
     /// the VAD goes on from where it stopped, so they are the same as heard all at once, and a long recording's first
-    /// piece doesn't wait for all of it to be heard.
+    /// piece doesn't wait for all of it to be heard. A supplied external mask takes precedence over Silero.
     fn heard_to(&mut self, to: usize) {
         let to = to.min(self.total_frames());
+        if let Some(mask) = self.external_vad.as_ref() {
+            append_external_mask_flags(&mut self.vf, self.base_frame, to, mask, &mut self.vad_done);
+            return;
+        }
+
         let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
         let base_samp = self.base_frame * FR as usize;
         for f in self.base_frame + self.vf.len()..to {
@@ -178,6 +239,10 @@ impl<'m> Transcription<'m> {
             let end = self.base_frame + self.vf.len();
             if let Some(f) = (i..end).find(|&f| self.vf_at(f)) {
                 return Some(f);
+            }
+            // A short/malformed external mask must not make this loop spin forever.
+            if end <= i {
+                return None;
             }
             i = end;
         }
@@ -263,11 +328,11 @@ impl Transcription<'_> {
     fn next_here(&mut self) -> Option<Vec<Word>> {
         let n = self.total_frames();
         let tail_pad = (SR / FR) as usize;
-        // when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the
-        // head has just read: one encoder pass, not two. That audio ends 0.24 s into the pause, with no silence added
-        // (the head needs it so: with 0.8 s more silence heard, its P falls from ~0.95 to ~0.4); the words come out
-        // the same or better (FLEURS, LibriSpeech, Golos, VOA: WER within +-0.3 of decoding the piece again with the
-        // silence added, no last words lost)
+        // when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the head read:
+        // one encoder pass, not two. That audio ends 0.24 s into the pause, with no silence added (the head needs it
+        // so: with 0.8 s more silence heard, its P falls from ~0.95 to ~0.4); the words come out the same or better
+        // (FLEURS, LibriSpeech, Golos, VOA: WER within +-0.3 of decoding the piece again with the silence added, no
+        // last words lost).
         let share = self.m.asr.has_head();
         loop {
             let Some(first) = self.speech_from(self.open0) else {
@@ -400,7 +465,45 @@ impl Transcription<'_> {
     }
 }
 
+/// Append the external mask slice needed by the current sliding window.
+/// The mask uses absolute frame indices; `vf` starts at `base_frame` and may be drained as decoding advances.
+fn append_external_mask_flags(vf: &mut Vec<bool>, base_frame: usize, to: usize, mask: &[bool], vad_done: &mut usize) {
+    for f in base_frame + vf.len()..to {
+        // `set_external_vad_mask` supplies the full mask before audio starts. The defensive default is false
+        // for callers that use the unchecked legacy `finish()` with a malformed mask.
+        vf.push(mask.get(f).copied().unwrap_or(false));
+        *vad_done = (f + 1) * FR as usize;
+    }
+}
+
 /// Frame halfway between word j and j + 1.
 fn cut(ws: &[W], j: usize) -> usize {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The external mask is kept on the original timeline even after old audio/VAD frames are drained.
+    #[test]
+    fn external_mask_uses_absolute_frame_indices() {
+        let mask = [false, true, true, false, true, false];
+        let base_frame = 2;
+        let mut vf = Vec::new();
+        let mut vad_done = base_frame * FR as usize;
+        append_external_mask_flags(&mut vf, base_frame, 6, &mask, &mut vad_done);
+        assert_eq!(vf, vec![true, false, true, false]);
+        assert_eq!(vad_done / FR as usize, 6);
+    }
+
+    #[test]
+    fn external_mask_missing_tail_is_silence_only_in_unchecked_path() {
+        let mask = [false, true];
+        let mut vf = Vec::new();
+        let mut vad_done = 0;
+        append_external_mask_flags(&mut vf, 0, 4, &mask, &mut vad_done);
+        assert_eq!(vf, vec![false, true, false, false]);
+        assert_eq!(vad_done / FR as usize, 4);
+    }
 }
